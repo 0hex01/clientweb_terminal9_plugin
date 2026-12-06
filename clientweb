@@ -1,0 +1,528 @@
+#!/usr/bin/env python3
+"""A command-line launcher for ClientWeb's embedded terminal/browser app."""
+
+import argparse
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from urllib.parse import urlencode, urlsplit
+
+
+VERSION = "0.5.0"
+SEARCH_URL = "https://duckduckgo.com/?"
+SUPPORTED_SCHEMES = {"http", "https", "ftp", "file"}
+PROJECT_DIR = Path(__file__).resolve().parent
+APP_BINARY = PROJECT_DIR / "clientweb-app"
+
+
+def history_file():
+    data_home = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
+    return data_home / "clientweb" / "history.txt"
+
+
+def bookmarks_file():
+    data_home = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
+    return data_home / "clientweb" / "bookmarks.tsv"
+
+
+def read_history():
+    try:
+        return [line for line in history_file().read_text(encoding="utf-8").splitlines()
+                if line]
+    except FileNotFoundError:
+        return []
+
+
+def read_bookmarks():
+    entries = []
+    try:
+        lines = bookmarks_file().read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return entries
+    for line in lines:
+        title, separator, url = line.partition("\t")
+        if separator and url:
+            entries.append((title, url))
+    return entries
+
+
+def write_history(entries):
+    path = history_file()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".history-", dir=path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            output.write("".join(f"{entry}\n" for entry in entries))
+        os.replace(temporary, path)
+        os.chmod(path, 0o600)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def write_bookmarks(entries):
+    path = bookmarks_file()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".bookmarks-", dir=path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            for title, url in entries:
+                output.write(f"{title.replace(chr(9), ' ')}\t{url}\n")
+        os.replace(temporary, path)
+        os.chmod(path, 0o600)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def save_bookmark(title, url):
+    entries = read_bookmarks()
+    entries = [entry for entry in entries if entry[1] != url]
+    entries.append((title or url, url))
+    write_bookmarks(entries)
+
+
+def list_bookmarks():
+    entries = list(reversed(read_bookmarks()))
+    for number, (title, url) in enumerate(entries, start=1):
+        print(f"{number}\t{title}\t{url}")
+    return entries
+
+
+def open_bookmark(number):
+    entries = list(reversed(read_bookmarks()))
+    if number < 1 or number > len(entries):
+        print("clientweb: bookmark number not found", file=sys.stderr)
+        return 1
+    return open_target(entries[number - 1][1])
+
+
+def interactive_bookmarks():
+    entries = list_bookmarks()
+    if not entries:
+        print("No bookmarks saved.")
+        return 0
+    try:
+        choice = input("Open bookmark number (Enter to cancel): ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return 0
+    if not choice:
+        return 0
+    try:
+        number = int(choice)
+    except ValueError:
+        print("clientweb: enter a bookmark number", file=sys.stderr)
+        return 2
+    return open_bookmark(number)
+
+
+def request_current_app(message):
+    socket_path = os.environ.get("CLIENTWEB_SOCKET")
+    if not socket_path:
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(3)
+            connection.connect(socket_path)
+            connection.sendall(message)
+            return connection.recv(4096).decode("utf-8", errors="replace").strip()
+    except OSError:
+        return None
+
+
+def add_current_bookmark():
+    response = request_current_app(b"__CLIENTWEB_BOOKMARK_ADD__\n")
+    if response is None:
+        print("clientweb: add bookmark is only available inside its terminal.",
+              file=sys.stderr)
+        return 1
+    status, separator, details = response.partition("\t")
+    if not separator or status != "OK":
+        print(details or "clientweb: could not add bookmark", file=sys.stderr)
+        return 1
+    title, separator, url = details.partition("\t")
+    if not separator or not url:
+        print("clientweb: invalid response while adding bookmark", file=sys.stderr)
+        return 1
+    save_bookmark(title, url)
+    print(f"Bookmarked: {title} ({url})")
+    return 0
+
+
+def handle_history(action, number=None):
+    entries = read_history()
+    if action == "list":
+        for index, url in enumerate(reversed(entries), start=1):
+            print(f"{index}\t{url}")
+        return 0
+    if action == "clear":
+        write_history([])
+        return 0
+    if number is None or number < 1 or number > len(entries):
+        print("clientweb: website history entry not found", file=sys.stderr)
+        return 1
+    position = len(entries) - number
+    if action == "get":
+        print(entries[position])
+    elif action == "delete":
+        del entries[position]
+        write_history(entries)
+    return 0
+
+
+def normalize_target(value, force_search=False):
+    target = " ".join(value.strip().split())
+    if not target:
+        raise ValueError("enter a URL or search terms")
+
+    if force_search or any(char.isspace() for char in target):
+        return SEARCH_URL + urlencode({"q": target})
+
+    if target.startswith(("/", "./", "../")):
+        return Path(target).expanduser().resolve().as_uri()
+
+    # Treat a bare host:port as a local HTTP address, not a URL scheme.
+    if re.match(r"^(localhost|127(?:\.\d{1,3}){3}|\[[0-9a-f:]+\]):\d+(?:/|$)",
+                target, re.IGNORECASE):
+        target = "http://" + target
+    elif not re.match(r"^[a-z][a-z0-9+.-]*:", target, re.IGNORECASE):
+        target = "https://" + target
+
+    parsed = urlsplit(target)
+    scheme = parsed.scheme.lower()
+    if scheme not in SUPPORTED_SCHEMES:
+        raise ValueError(f"unsupported URL scheme: {scheme}")
+    if scheme in {"http", "https", "ftp"} and not parsed.hostname:
+        raise ValueError("the URL must include a host name")
+    if parsed.username or parsed.password:
+        raise ValueError("URLs containing embedded passwords are not opened")
+    return target
+
+
+def run_text_browser(url, dump=False):
+    lynx = shutil.which("lynx")
+    if not lynx:
+        print("clientweb needs Lynx. Install it with: sudo apt install lynx",
+              file=sys.stderr)
+        return 127
+
+    command = [lynx]
+    if dump:
+        width = shutil.get_terminal_size((80, 24)).columns
+        command.extend(["-dump", "-nolist", f"-width={max(40, width)}"])
+    command.append(url)
+    try:
+        return subprocess.run(command, check=False).returncode
+    except OSError as exc:
+        print(f"clientweb: could not start Lynx: {exc}", file=sys.stderr)
+        return 127
+
+
+def ensure_app():
+    make = shutil.which("make")
+    if not make:
+        print("clientweb needs make and a C++ compiler to build its app.",
+              file=sys.stderr)
+        return False
+
+    sources = (PROJECT_DIR / "clientweb-app.cpp", PROJECT_DIR / "Makefile")
+    if APP_BINARY.exists() and all(
+            APP_BINARY.stat().st_mtime >= source.stat().st_mtime
+            for source in sources):
+        return True
+
+    result = subprocess.run([make, "-C", str(PROJECT_DIR), "clientweb-app"],
+                            check=False)
+    if result.returncode != 0 or not APP_BINARY.exists():
+        print("clientweb: build failed; check the GTK, VTE, and WebKitGTK "
+              "development/runtime packages.", file=sys.stderr)
+        return False
+    return True
+
+
+def launch_app(url=None, private=False):
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        print("clientweb: no graphical display is available; try --text",
+              file=sys.stderr)
+        return 1
+
+    if not ensure_app():
+        return 1
+    command = [str(APP_BINARY)]
+    if url:
+        command.extend(["--private", url] if private else [url])
+    try:
+        subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                         start_new_session=True, close_fds=True)
+    except OSError as exc:
+        print(f"clientweb: could not start its terminal window: {exc}",
+              file=sys.stderr)
+        return 1
+    print("ClientWeb opened.")
+    return 0
+
+
+def send_to_current_app(url=None, close=False, private=False, navigation=None,
+                        mode_change=None):
+    socket_path = os.environ.get("CLIENTWEB_SOCKET")
+    if not socket_path:
+        return None
+    if close:
+        message = b"__CLIENTWEB_CLOSE__\n"
+    elif navigation == "back":
+        message = b"__CLIENTWEB_BACK__\n"
+    elif navigation == "forward":
+        message = b"__CLIENTWEB_FORWARD__\n"
+    elif mode_change == "on":
+        message = b"__CLIENTWEB_PRIVATE_MODE_ON__\n"
+    elif mode_change == "off":
+        message = b"__CLIENTWEB_PRIVATE_MODE_OFF__\n"
+    elif private:
+        message = b"__CLIENTWEB_PRIVATE__\t" + (url or "").encode("utf-8") + b"\n"
+    else:
+        message = (url or "").encode("utf-8") + b"\n"
+    if len(message) > 8192:
+        print("clientweb: address is too long", file=sys.stderr)
+        return 1
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            if mode_change is not None:
+                connection.settimeout(3)
+            connection.connect(socket_path)
+            connection.sendall(message)
+            if mode_change is not None:
+                response_bytes = bytearray()
+                while not response_bytes.endswith(b"\n"):
+                    chunk = connection.recv(1024)
+                    if not chunk:
+                        break
+                    response_bytes.extend(chunk)
+                response = response_bytes.decode(
+                    "utf-8", errors="replace").strip()
+                if response == "OK":
+                    return 0
+                if response.startswith("ERR\t"):
+                    response = response[4:]
+                print(response or
+                      "clientweb: private mode could not be changed",
+                      file=sys.stderr)
+                return 1
+        return 0
+    except OSError:
+        return None
+
+
+def open_target(url, text=False, dump=False, private=False):
+    if text or dump:
+        return run_text_browser(url, dump=dump)
+    status = send_to_current_app(url, private=private)
+    if status is not None:
+        return status
+    return launch_app(url, private=private)
+
+
+def interactive_loop():
+    while True:
+        try:
+            entry = input("clientweb URL or search (q to quit): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if entry.lower() in {"q", "quit", "exit"}:
+            return 0
+        if not entry:
+            continue
+        try:
+            target = normalize_target(entry)
+        except ValueError as exc:
+            print(f"clientweb: {exc}", file=sys.stderr)
+            continue
+        status = open_target(target, text=True)
+        if status:
+            print(f"clientweb: browser exited with status {status}", file=sys.stderr)
+
+
+def main(argv=None):
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    parser = argparse.ArgumentParser(
+        prog="clientweb",
+        description="Open pages beneath the command in ClientWeb's terminal window.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Commands in the embedded terminal:\n"
+            "  url <address>                 Open in the pane's current mode\n"
+            "  url private <address>         Open this address privately once\n"
+            "  add bookmark                  Save the current normal page\n"
+            "  bookmarks                     List and select saved bookmarks\n"
+            "  bookmarks <number>            Open a bookmark directly\n"
+            "  history                       List normal website visits\n"
+            "  history <number>              Delete a website history entry\n"
+            "  back                          Go back in this pane's page history\n"
+            "  forward                       Go forward in this pane's page history\n"
+            "  private                       Use private browsing in this pane\n"
+            "  private off                   Return this pane to normal browsing\n"
+            "  exit                          Close this tab, or the window if last\n"
+            "  clear                         Clear the terminal display\n"
+            "  clear history                 Clear website and Bash command history\n"
+            "  close                         Hide the webpage and return to terminal\n"
+            "  help                          Show this command reference\n\n"
+            "Browser shortcuts:\n"
+            "  Ctrl+L                        Enter an address\n"
+            "  Ctrl+Shift+T                  Hide webpage, show terminal\n"
+            "  Alt+Left / Alt+Right          Back / forward\n"
+            "  Right-click link              Open link in a new terminal tab\n"
+            "  Right-click link              Open link in a private terminal tab\n"
+            "  F5                            Reload\n\n"
+            "Examples:\n"
+            "  clientweb https://example.com\n"
+            "  clientweb --private https://example.com\n"
+            "  clientweb --text https://example.com"
+        ),
+    )
+    parser.add_argument("target", nargs="?", help="URL or search terms")
+    parser.add_argument("-s", "--search", action="store_true",
+                        help="treat target as search terms")
+    parser.add_argument("-t", "--text", action="store_true",
+                        help="use Lynx instead of opening a graphical browser")
+    parser.add_argument("-d", "--dump", action="store_true",
+                        help="print page text with Lynx and exit")
+    parser.add_argument("--private", action="store_true",
+                        help="use a temporary, non-persistent browser context")
+    parser.add_argument("--normalize-target", help=argparse.SUPPRESS)
+    parser.add_argument("--bookmark-add", action="store_true",
+                        help=argparse.SUPPRESS)
+    parser.add_argument("--close", action="store_true",
+                        help=argparse.SUPPRESS)
+    navigation_options = parser.add_mutually_exclusive_group()
+    navigation_options.add_argument("--back", action="store_true",
+                                    help=argparse.SUPPRESS)
+    navigation_options.add_argument("--forward", action="store_true",
+                                    help=argparse.SUPPRESS)
+    navigation_options.add_argument("--private-mode-on", action="store_true",
+                                    help=argparse.SUPPRESS)
+    navigation_options.add_argument("--private-mode-off", action="store_true",
+                                    help=argparse.SUPPRESS)
+    history_options = parser.add_mutually_exclusive_group()
+    history_options.add_argument("--history-list", action="store_true",
+                                 help=argparse.SUPPRESS)
+    history_options.add_argument("--history-get", type=int,
+                                 help=argparse.SUPPRESS)
+    history_options.add_argument("--history-delete", type=int,
+                                 help=argparse.SUPPRESS)
+    history_options.add_argument("--history-clear", action="store_true",
+                                 help=argparse.SUPPRESS)
+    parser.add_argument("--version", action="version", version=f"clientweb {VERSION}")
+    if arguments == ["help"]:
+        parser.print_help()
+        return 0
+    if arguments and arguments[0] == "bookmarks":
+        if len(arguments) == 1:
+            return interactive_bookmarks()
+        if len(arguments) == 2:
+            try:
+                return open_bookmark(int(arguments[1]))
+            except ValueError:
+                print("clientweb: bookmark number must be an integer",
+                      file=sys.stderr)
+                return 2
+        print("Usage: clientweb bookmarks [number]", file=sys.stderr)
+        return 2
+    args = parser.parse_args(arguments)
+
+    if args.back or args.forward:
+        if args.target or args.search or args.text or args.dump or args.private:
+            parser.error("navigation commands cannot be combined with a target")
+        navigation = "back" if args.back else "forward"
+        status = send_to_current_app(navigation=navigation)
+        if status is None:
+            print(f"clientweb: {navigation} is only available inside its terminal.",
+                  file=sys.stderr)
+            return 1
+        return status
+
+    if args.private_mode_on or args.private_mode_off:
+        if args.target or args.search or args.text or args.dump or args.private:
+            parser.error("private mode commands cannot be combined with a target")
+        mode_change = "on" if args.private_mode_on else "off"
+        status = send_to_current_app(mode_change=mode_change)
+        if status is None:
+            print("clientweb: private mode can only be changed inside its terminal.",
+                  file=sys.stderr)
+            return 1
+        return status
+
+    if args.bookmark_add:
+        if args.target or args.private or args.text or args.dump or args.close:
+            parser.error("bookmark adding cannot be combined with other options")
+        return add_current_bookmark()
+
+    if args.normalize_target is not None:
+        if args.target or args.search or args.text or args.dump or args.private or args.close:
+            parser.error("target normalization cannot be combined with other options")
+        try:
+            print(normalize_target(args.normalize_target))
+        except ValueError as exc:
+            parser.error(str(exc))
+        return 0
+
+    history_action = None
+    history_number = None
+    if args.history_list:
+        history_action = "list"
+    elif args.history_get is not None:
+        history_action, history_number = "get", args.history_get
+    elif args.history_delete is not None:
+        history_action, history_number = "delete", args.history_delete
+    elif args.history_clear:
+        history_action = "clear"
+    if history_action:
+        if args.target or args.search or args.text or args.dump or args.private or args.close:
+            parser.error("website history operations cannot be combined with a target")
+        return handle_history(history_action, history_number)
+
+    if args.close:
+        if args.target or args.search or args.text or args.dump or args.private:
+            parser.error("--close cannot be combined with other options")
+        status = send_to_current_app(close=True)
+        if status is None:
+            print("clientweb: close is only available inside its terminal.",
+                  file=sys.stderr)
+            return 1
+        return status
+
+    if not args.target:
+        if args.search or args.dump or args.private:
+            parser.error("--search, --dump, and --private require a target")
+        if args.text and not sys.stdin.isatty():
+            parser.error("provide a URL when running without a terminal")
+        if args.text:
+            return interactive_loop()
+        status = send_to_current_app()
+        return launch_app() if status is None else status
+
+    try:
+        target = normalize_target(args.target, force_search=args.search)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.private and (args.text or args.dump):
+        parser.error("--private cannot be combined with --text or --dump")
+    return open_target(target, text=args.text, dump=args.dump,
+                       private=args.private)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
